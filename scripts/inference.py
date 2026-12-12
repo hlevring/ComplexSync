@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import argparse
+import json
 import os
+import time
 
 import torch
 from accelerate.utils import set_seed
@@ -22,6 +24,7 @@ from omegaconf import OmegaConf
 
 from latentsync.models.unet import UNet3DConditionModel
 from latentsync.pipelines.lipsync_pipeline import LipsyncPipeline
+from latentsync.utils.timing import StageTimer
 from latentsync.whisper.audio2feature import Audio2Feature
 
 WHISPER_FILES = {
@@ -66,7 +69,34 @@ def build_pipeline(config, args, dtype):
     ).to("cuda")
 
 
-def run(pipeline, config, args, dtype, video_path, audio_path, video_out_path):
+def timing_json_path(video_out_path, timing_json, directory_mode):
+    """Per-video timing file. A directory --timing_json applies in directory mode."""
+    if directory_mode and timing_json:
+        os.makedirs(timing_json, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(video_out_path))[0]
+        return os.path.join(timing_json, stem + ".timing.json")
+    if timing_json and not directory_mode:
+        parent = os.path.dirname(os.path.abspath(timing_json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        return timing_json
+    stem, _ext = os.path.splitext(video_out_path)
+    return stem + ".timing.json"
+
+
+def write_timing(timer, path, model_load_s, video_out_path):
+    payload = timer.to_dict()
+    payload["model_load_s"] = model_load_s
+    payload["video_out_path"] = video_out_path
+    if torch.cuda.is_available():
+        payload["device"] = torch.cuda.get_device_name(0)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.write("\n")
+    print(f"TIMING json {path}")
+
+
+def run(pipeline, config, args, dtype, video_path, audio_path, video_out_path, timer, model_load_s, timing_path):
     kwargs = dict(
         video_path=video_path,
         audio_path=audio_path,
@@ -79,11 +109,15 @@ def run(pipeline, config, args, dtype, video_path, audio_path, video_out_path):
         width=config.data.resolution,
         height=config.data.resolution,
         mask_image_path=config.data.mask_image_path,
+        timer=timer,
     )
     if args.model_type == "stage1":
         pipeline.stage1_forward(**kwargs)
     else:
         pipeline.noalign_occ_forward(silence_ref=args.silence_ref, **kwargs)
+    if timer is not None and timer.enabled:
+        timer.report()
+        write_timing(timer, timing_path, model_load_s, video_out_path)
 
 
 def main(config, args):
@@ -102,7 +136,17 @@ def main(config, args):
     print(f"Input audio path: {args.audio_path}")
     print(f"Loaded checkpoint path: {args.inference_ckpt_path}")
 
+    if args.profile and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    load_start = time.perf_counter()
     pipeline = build_pipeline(config, args, dtype)
+    if args.profile and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    model_load_s = time.perf_counter() - load_start
+    if args.profile:
+        device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+        print(f"TIMING device {device_name}")
+        print(f"TIMING model_load {model_load_s:.3f}s")
 
     if args.seed != -1:
         set_seed(args.seed)
@@ -111,11 +155,19 @@ def main(config, args):
 
     print(f"Initial seed: {torch.initial_seed()}")
 
+    directory_mode = os.path.isdir(args.video_path)
     if os.path.isfile(args.video_path):
-        run(pipeline, config, args, dtype, args.video_path, args.audio_path, args.video_out_path)
+        timer = StageTimer() if args.profile else None
+        timing_path = (
+            timing_json_path(args.video_out_path, args.timing_json, directory_mode=False) if args.profile else None
+        )
+        run(
+            pipeline, config, args, dtype, args.video_path, args.audio_path, args.video_out_path,
+            timer, model_load_s, timing_path,
+        )
         print("infer done")
 
-    elif os.path.isdir(args.video_path):
+    elif directory_mode:
         video_names = sorted(os.listdir(args.video_path))
         for video_name in video_names:
             if not video_name.endswith(".mp4"):
@@ -134,7 +186,14 @@ def main(config, args):
             os.makedirs(os.path.dirname(video_out_path), exist_ok=True)
 
             try:
-                run(pipeline, config, args, dtype, video_path, audio_path, video_out_path)
+                timer = StageTimer() if args.profile else None
+                timing_path = (
+                    timing_json_path(video_out_path, args.timing_json, directory_mode=True) if args.profile else None
+                )
+                run(
+                    pipeline, config, args, dtype, video_path, audio_path, video_out_path,
+                    timer, model_load_s, timing_path,
+                )
                 print("infer done")
             except Exception as e:
                 print(f"Failed to process {video_name}: {e}")
@@ -158,6 +217,17 @@ if __name__ == "__main__":
         "--silence_ref",
         action="store_true",
         help="Stage 3: during audio silences use a nearby closed-mouth frame as reference instead of the same frame",
+    )
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Print per-phase GPU timings and write a timing JSON file. Does not change the video.",
+    )
+    parser.add_argument(
+        "--timing_json",
+        type=str,
+        default=None,
+        help="Timing JSON path. Defaults to the output path with .timing.json. In directory mode, a directory.",
     )
     parser.add_argument("--model_root", type=str, default=os.environ.get("MODEL_ROOT", "models"))
     parser.add_argument(

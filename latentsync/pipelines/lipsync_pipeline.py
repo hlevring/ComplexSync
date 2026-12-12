@@ -30,6 +30,7 @@ from util.util import VideoWriter
 from ..utils.image_processor import ImageProcessor, load_fixed_mask
 from ..utils.face_utils import detect_and_track_face, crop_and_align_face
 from ..utils.silence_ref import silence_reference_indices
+from ..utils.timing import NullTimer
 from ..whisper.audio2feature import Audio2Feature
 import tqdm
 from insightface.app import FaceAnalysis
@@ -124,6 +125,10 @@ class LipsyncPipeline(DiffusionPipeline):
             providers=[('CUDAExecutionProvider', {'device_id': '0'})]
         )
         self.insightface_app.prepare(ctx_id=0, det_size=(640, 640))
+        # onnxruntime does not always print this, and a CPU fallback would make face timing meaningless.
+        detection = self.insightface_app.models.get("detection")
+        if detection is not None:
+            print(f"InsightFace providers: {detection.session.get_providers()}")
 
     def enable_vae_slicing(self):
         self.vae.enable_slicing()
@@ -376,10 +381,13 @@ class LipsyncPipeline(DiffusionPipeline):
         generator: Optional[Union[torch.Generator, List[torch.Generator]]] = None,
         callback: Optional[Callable[[int, int, torch.FloatTensor], None]] = None,
         callback_steps: Optional[int] = 1,
+        timer=None,
         **kwargs,
     ):
         is_train = self.unet.training
         self.unet.eval()
+        timer = NullTimer() if timer is None else timer
+        timer.mark_wall_start()
 
         device = self._execution_device
         mask_image = load_fixed_mask(height, mask_image_path)
@@ -398,51 +406,57 @@ class LipsyncPipeline(DiffusionPipeline):
 
         extra_step_kwargs = self.prepare_extra_step_kwargs(generator, eta)
 
-        whisper_feature = self.audio_encoder.audio2feat(audio_path)
-        whisper_chunks = self.audio_encoder.feature2chunks(feature_array=whisper_feature, fps=video_fps)
+        with timer.section("audio_whisper"):
+            whisper_feature = self.audio_encoder.audio2feat(audio_path)
+            whisper_chunks = self.audio_encoder.feature2chunks(feature_array=whisper_feature, fps=video_fps)
         total_num_frames = len(whisper_chunks)
 
-        video_frames = read_video(video_path, change_fps=False, use_decord=False)
+        with timer.section("video_read"):
+            video_frames = read_video(video_path, change_fps=False, use_decord=False)
 
-        det_res = self.loop_video(whisper_chunks, video_frames)
+        with timer.section("face_detect_align"):
+            det_res = self.loop_video(whisper_chunks, video_frames)
         if det_res is None:
             raise RuntimeError(f"No face detected in {video_path}")
         video_frames, faces, lms, crop_rects, Ms, face_flags = det_res
 
         num_channels_latents = self.vae.config.latent_channels
 
-        all_latents = self.prepare_latents(
-            total_num_frames,
-            num_channels_latents,
-            height,
-            width,
-            weight_dtype,
-            device,
-            generator,
-        )
+        with timer.section("latent_init", frames=total_num_frames):
+            all_latents = self.prepare_latents(
+                total_num_frames,
+                num_channels_latents,
+                height,
+                width,
+                weight_dtype,
+                device,
+                generator,
+            )
 
-        ref_pixel_values, masked_pixel_values, masks, blur_masks = self.image_processor.prepare_masks_and_masked_images(
-            faces, lms=lms, need_blur=True
-        )
+        with timer.section("mask_prep", frames=total_num_frames):
+            ref_pixel_values, masked_pixel_values, masks, blur_masks = self.image_processor.prepare_masks_and_masked_images(
+                faces, lms=lms, need_blur=True
+            )
 
-        mask_latents, masked_image_latents = self.prepare_mask_latents(
-            masks,
-            masked_pixel_values,
-            height,
-            width,
-            weight_dtype,
-            device,
-            generator,
-            False,
-        )
+        with timer.section("vae_encode", frames=total_num_frames):
+            mask_latents, masked_image_latents = self.prepare_mask_latents(
+                masks,
+                masked_pixel_values,
+                height,
+                width,
+                weight_dtype,
+                device,
+                generator,
+                False,
+            )
 
-        ref_latents = self.prepare_image_latents(
-            ref_pixel_values,
-            device,
-            weight_dtype,
-            generator,
-            False,
-        )
+            ref_latents = self.prepare_image_latents(
+                ref_pixel_values,
+                device,
+                weight_dtype,
+                generator,
+                False,
+            )
 
         with self.progress_bar(total=num_inference_steps) as progress_bar:
 
@@ -511,85 +525,103 @@ class LipsyncPipeline(DiffusionPipeline):
                 counter = torch.zeros((1, 1, total_num_frames, 1, 1)).to(device, weight_dtype)
                 for index_start in range(0, total_num_frames, num_frames - overlap):
                     index_start -= shift
-                    idx_list = list(range(index_start, index_start + num_frames))
-                    latents = []
-                    audio_embeds = []
-                    infer_mask_latents = []
-                    infer_masked_image_latents = []
-                    infer_ref_latents = []
-                    for idx in idx_list:
-                        if idx >= all_latents.shape[2]:
-                            idx = all_latents.shape[2] - 1
-                        latents.append(all_latents[:, :, idx])
-                        audio_embeds.append(whisper_chunks[idx])
-                        infer_mask_latents.append(mask_latents[:, :, idx])
-                        # if idx in fl_frame_idxs and (len(latents) == 1 or len(latents) == num_frames):
-                        #     infer_masked_image_latents.append(fl_all_latents[:, :, fl_frame_idxs.index(idx)])
-                        # else:
-                        infer_masked_image_latents.append(masked_image_latents[:, :, idx])
-                        infer_ref_latents.append(ref_latents[:, :, idx])
-                    latents = torch.stack(latents, 2)
-                    audio_embeds = torch.stack(audio_embeds, 0).to(device, dtype=weight_dtype)
-                    infer_mask_latents = torch.stack(infer_mask_latents, 2)
-                    infer_masked_image_latents = torch.stack(infer_masked_image_latents, 2)
-                    infer_ref_latents = torch.stack(infer_ref_latents, 2)
+                    # Window assembly and the scheduler step are both "sampler":
+                    # the unet section is the network call only, and the two should
+                    # still add up with the other sections to the wall time.
+                    with timer.section("sampler"):
+                        idx_list = list(range(index_start, index_start + num_frames))
+                        latents = []
+                        audio_embeds = []
+                        infer_mask_latents = []
+                        infer_masked_image_latents = []
+                        infer_ref_latents = []
+                        for idx in idx_list:
+                            if idx >= all_latents.shape[2]:
+                                idx = all_latents.shape[2] - 1
+                            latents.append(all_latents[:, :, idx])
+                            audio_embeds.append(whisper_chunks[idx])
+                            infer_mask_latents.append(mask_latents[:, :, idx])
+                            # if idx in fl_frame_idxs and (len(latents) == 1 or len(latents) == num_frames):
+                            #     infer_masked_image_latents.append(fl_all_latents[:, :, fl_frame_idxs.index(idx)])
+                            # else:
+                            infer_masked_image_latents.append(masked_image_latents[:, :, idx])
+                            infer_ref_latents.append(ref_latents[:, :, idx])
+                        latents = torch.stack(latents, 2)
+                        audio_embeds = torch.stack(audio_embeds, 0).to(device, dtype=weight_dtype)
+                        infer_mask_latents = torch.stack(infer_mask_latents, 2)
+                        infer_masked_image_latents = torch.stack(infer_masked_image_latents, 2)
+                        infer_ref_latents = torch.stack(infer_ref_latents, 2)
 
-                    input_latents = torch.cat([latents] * 3)
-                    null_audio_embeds = torch.zeros_like(audio_embeds)
-                    audio_embeds = torch.cat([null_audio_embeds, audio_embeds, null_audio_embeds])
-                    motion_switchs = torch.tensor([0, 0, 1]).to(device, dtype=weight_dtype)
-                    infer_mask_latents = torch.cat([infer_mask_latents] * 3)
-                    infer_masked_image_latents = torch.cat([infer_masked_image_latents] * 3)
-                    infer_ref_latents = torch.cat([infer_ref_latents] * 3)
+                        input_latents = torch.cat([latents] * 3)
+                        null_audio_embeds = torch.zeros_like(audio_embeds)
+                        audio_embeds = torch.cat([null_audio_embeds, audio_embeds, null_audio_embeds])
+                        motion_switchs = torch.tensor([0, 0, 1]).to(device, dtype=weight_dtype)
+                        infer_mask_latents = torch.cat([infer_mask_latents] * 3)
+                        infer_masked_image_latents = torch.cat([infer_masked_image_latents] * 3)
+                        infer_ref_latents = torch.cat([infer_ref_latents] * 3)
 
-                    input_latents = torch.cat(
-                        [input_latents, infer_mask_latents, infer_masked_image_latents, infer_ref_latents],
-                        dim=1
-                    )
-                    noise_pred = self.unet(
-                        input_latents, t, encoder_hidden_states=audio_embeds, motion_switchs=motion_switchs
-                    ).sample
+                        input_latents = torch.cat(
+                            [input_latents, infer_mask_latents, infer_masked_image_latents, infer_ref_latents],
+                            dim=1
+                        )
+                    with timer.section("unet"):
+                        noise_pred = self.unet(
+                            input_latents, t, encoder_hidden_states=audio_embeds, motion_switchs=motion_switchs
+                        ).sample
 
-                    noise_pred_uncond, noise_pred_audio, noise_pred_motion = noise_pred.chunk(3)
-                    noise_pred = noise_pred_uncond + \
-                                 guidance_scale * (noise_pred_audio - noise_pred_uncond) + \
-                                 0.5 * (noise_pred_motion - noise_pred_uncond)
+                    with timer.section("sampler"):
+                        noise_pred_uncond, noise_pred_audio, noise_pred_motion = noise_pred.chunk(3)
+                        noise_pred = noise_pred_uncond + \
+                                     guidance_scale * (noise_pred_audio - noise_pred_uncond) + \
+                                     0.5 * (noise_pred_motion - noise_pred_uncond)
 
-                    latents = self.scheduler.step(noise_pred, t, latents, **extra_step_kwargs).prev_sample
+                        latents = self.scheduler.step(noise_pred, t, latents, **extra_step_kwargs).prev_sample
 
-                    for iii in range(num_frames):
-                        p = index_start + iii
-                        if p >= all_latents.shape[2]:
-                            break
-                        pred_latents[:, :, p] += latents[:, :, iii]
-                        counter[:, :, p] += 1
-                shift += shift_offset
-                pred_latents = pred_latents / counter
-                all_latents = pred_latents
+                        for iii in range(num_frames):
+                            p = index_start + iii
+                            if p >= all_latents.shape[2]:
+                                break
+                            pred_latents[:, :, p] += latents[:, :, iii]
+                            counter[:, :, p] += 1
+                with timer.section("sampler"):
+                    shift += shift_offset
+                    pred_latents = pred_latents / counter
+                    all_latents = pred_latents
 
                 progress_bar.update()
 
         # all_latents[:, :, fl_frame_idxs] = fl_all_latents
 
-        sync_outs = self.decode_latents(all_latents)
+        with timer.section("vae_decode", frames=total_num_frames):
+            sync_outs = self.decode_latents(all_latents)
 
-        sync_outs = self.paste_surrounding_pixels_back(
-            sync_outs, ref_pixel_values, 1 - blur_masks, device, weight_dtype
-        )
+        with timer.section("paste_back", frames=total_num_frames):
+            sync_outs = self.paste_surrounding_pixels_back(
+                sync_outs, ref_pixel_values, 1 - blur_masks, device, weight_dtype
+            )
 
         org_h, org_w = video_frames[0].shape[:2]
-        out_video = VideoWriter(video_out_path, org_h, org_w, fps=video_fps, audio_stream=audio_path)
-        for frame, face_flag, sync_out, crop_rect, M in zip(video_frames, face_flags, sync_outs, crop_rects, Ms):
-            if face_flag == 0:
-                out_video.write(frame)
-            else:
-                sync_out = (sync_out.cpu() / 2 + 0.5).clamp(0, 1) * 255
-                sync_out = np.transpose(sync_out.numpy(), (1, 2, 0)).astype(np.uint8)
-                x1, y1, x2, y2 = crop_rect
-                inv_face, inv_mask = self.get_inv_face(sync_out, (x2 - x1, y2 - y1), M, need_mask=True)
-                frame[y1:y2, x1:x2] = inv_face * inv_mask + frame[y1:y2, x1:x2] * (1 - inv_mask)
-                out_video.write(frame)
-        out_video.close()
+        with timer.section("warp_write", frames=total_num_frames):
+            out_video = VideoWriter(video_out_path, org_h, org_w, fps=video_fps, audio_stream=audio_path)
+            for frame, face_flag, sync_out, crop_rect, M in zip(video_frames, face_flags, sync_outs, crop_rects, Ms):
+                if face_flag == 0:
+                    out_video.write(frame)
+                else:
+                    sync_out = (sync_out.cpu() / 2 + 0.5).clamp(0, 1) * 255
+                    sync_out = np.transpose(sync_out.numpy(), (1, 2, 0)).astype(np.uint8)
+                    x1, y1, x2, y2 = crop_rect
+                    inv_face, inv_mask = self.get_inv_face(sync_out, (x2 - x1, y2 - y1), M, need_mask=True)
+                    frame[y1:y2, x1:x2] = inv_face * inv_mask + frame[y1:y2, x1:x2] * (1 - inv_mask)
+                    out_video.write(frame)
+        with timer.section("mux_close"):
+            out_video.close()
+
+        timer.set_meta(
+            frames=total_num_frames,
+            num_inference_steps=len(timesteps),
+            unet_batch=3,
+        )
+        timer.mark_wall_end()
 
         if is_train:
             self.unet.train()
@@ -614,10 +646,13 @@ class LipsyncPipeline(DiffusionPipeline):
         callback: Optional[Callable[[int, int, torch.FloatTensor], None]] = None,
         callback_steps: Optional[int] = 1,
         silence_ref: bool = False,
+        timer=None,
         **kwargs,
     ):
         is_train = self.unet.training
         self.unet.eval()
+        timer = NullTimer() if timer is None else timer
+        timer.mark_wall_start()
 
         device = self._execution_device
         mask_image = load_fixed_mask(height, mask_image_path)
@@ -634,61 +669,68 @@ class LipsyncPipeline(DiffusionPipeline):
             self.scheduler.timesteps -= 1
         timesteps = self.scheduler.timesteps
 
-        whisper_feature = self.audio_encoder.audio2feat(audio_path)
-        whisper_chunks = self.audio_encoder.feature2chunks(feature_array=whisper_feature, fps=video_fps)
+        with timer.section("audio_whisper"):
+            whisper_feature = self.audio_encoder.audio2feat(audio_path)
+            whisper_chunks = self.audio_encoder.feature2chunks(feature_array=whisper_feature, fps=video_fps)
         total_num_frames = len(whisper_chunks)
 
-        video_frames = read_video(video_path, change_fps=False, use_decord=False)
+        with timer.section("video_read"):
+            video_frames = read_video(video_path, change_fps=False, use_decord=False)
 
-        det_res = self.loop_video(whisper_chunks, video_frames, tracking=True)
+        with timer.section("face_detect_align"):
+            det_res = self.loop_video(whisper_chunks, video_frames, tracking=True)
         if det_res is None:
             raise RuntimeError(f"No face detected in {video_path}")
         video_frames, faces, lms, crop_rects, Ms, face_flags = det_res
 
         ref_idx = None
         if silence_ref:
-            ref_idx, plan = silence_reference_indices(np.array(lms, copy=True), audio_path, video_fps)
-            for p in plan:
-                print(
-                    f"silence_ref: {p['start_s']:.2f}-{p['end_s']:.2f}s -> reference frame {p['ref_frame']} "
-                    f"(openness {p['ref_openness']:.3f}, {p['distance_frames']} frames away)"
-                )
+            with timer.section("silence_ref_plan"):
+                ref_idx, plan = silence_reference_indices(np.array(lms, copy=True), audio_path, video_fps)
+                for p in plan:
+                    print(
+                        f"silence_ref: {p['start_s']:.2f}-{p['end_s']:.2f}s -> reference frame {p['ref_frame']} "
+                        f"(openness {p['ref_openness']:.3f}, {p['distance_frames']} frames away)"
+                    )
 
         num_channels_latents = self.vae.config.latent_channels
 
-        all_latents = self.prepare_latents(
-            total_num_frames,
-            num_channels_latents,
-            height,
-            width,
-            weight_dtype,
-            device,
-            generator,
-        )
+        with timer.section("latent_init", frames=total_num_frames):
+            all_latents = self.prepare_latents(
+                total_num_frames,
+                num_channels_latents,
+                height,
+                width,
+                weight_dtype,
+                device,
+                generator,
+            )
 
-        ref_pixel_values, masked_pixel_values, masks, blur_masks = self.image_processor.prepare_masks_and_masked_images(
-            faces, lms=lms, need_blur=True
-        )
+        with timer.section("mask_prep", frames=total_num_frames):
+            ref_pixel_values, masked_pixel_values, masks, blur_masks = self.image_processor.prepare_masks_and_masked_images(
+                faces, lms=lms, need_blur=True
+            )
 
-        mask_latents, masked_image_latents = self.prepare_mask_latents(
-            masks,
-            masked_pixel_values,
-            height,
-            width,
-            weight_dtype,
-            device,
-            generator,
-            False,
-        )
+        with timer.section("vae_encode", frames=total_num_frames):
+            mask_latents, masked_image_latents = self.prepare_mask_latents(
+                masks,
+                masked_pixel_values,
+                height,
+                width,
+                weight_dtype,
+                device,
+                generator,
+                False,
+            )
 
-        # Paste-back below still uses the same-frame ref_pixel_values; only the UNet reference is remapped.
-        ref_latents = self.prepare_image_latents(
-            ref_pixel_values if ref_idx is None else ref_pixel_values[torch.as_tensor(ref_idx)],
-            device,
-            weight_dtype,
-            generator,
-            False,
-        )
+            # Paste-back below still uses the same-frame ref_pixel_values; only the UNet reference is remapped.
+            ref_latents = self.prepare_image_latents(
+                ref_pixel_values if ref_idx is None else ref_pixel_values[torch.as_tensor(ref_idx)],
+                device,
+                weight_dtype,
+                generator,
+                False,
+            )
 
         with self.progress_bar(total=num_inference_steps) as progress_bar:
 
@@ -744,73 +786,88 @@ class LipsyncPipeline(DiffusionPipeline):
                 pred_latents = torch.zeros_like(all_latents)
                 counter = torch.zeros((1, 1, total_num_frames, 1, 1)).to(device, weight_dtype)
                 for index_start in range(0, total_num_frames, num_frames - 1):
-                    idx_list = list(range(index_start, index_start + num_frames))
-                    latents = []
-                    audio_embeds = []
-                    infer_mask_latents = []
-                    infer_masked_image_latents = []
-                    infer_ref_latents = []
-                    for idx in idx_list:
-                        if idx >= all_latents.shape[2]:
-                            idx = all_latents.shape[2] - 1
-                        latents.append(all_latents[:, :, idx])
-                        audio_embeds.append(whisper_chunks[idx])
-                        infer_mask_latents.append(mask_latents[:, :, idx])
-                        # if idx in fl_frame_idxs and (len(latents) == 1 or len(latents) == num_frames):
-                        #     infer_masked_image_latents.append(fl_all_latents[:, :, fl_frame_idxs.index(idx)])
-                        # else:
-                        infer_masked_image_latents.append(masked_image_latents[:, :, idx])
-                        infer_ref_latents.append(ref_latents[:, :, idx])
-                    latents = torch.stack(latents, 2)
-                    audio_embeds = torch.stack(audio_embeds, 0).to(device, dtype=weight_dtype)
-                    infer_mask_latents = torch.stack(infer_mask_latents, 2)
-                    infer_masked_image_latents = torch.stack(infer_masked_image_latents, 2)
-                    infer_ref_latents = torch.stack(infer_ref_latents, 2)
+                    with timer.section("sampler"):
+                        idx_list = list(range(index_start, index_start + num_frames))
+                        latents = []
+                        audio_embeds = []
+                        infer_mask_latents = []
+                        infer_masked_image_latents = []
+                        infer_ref_latents = []
+                        for idx in idx_list:
+                            if idx >= all_latents.shape[2]:
+                                idx = all_latents.shape[2] - 1
+                            latents.append(all_latents[:, :, idx])
+                            audio_embeds.append(whisper_chunks[idx])
+                            infer_mask_latents.append(mask_latents[:, :, idx])
+                            # if idx in fl_frame_idxs and (len(latents) == 1 or len(latents) == num_frames):
+                            #     infer_masked_image_latents.append(fl_all_latents[:, :, fl_frame_idxs.index(idx)])
+                            # else:
+                            infer_masked_image_latents.append(masked_image_latents[:, :, idx])
+                            infer_ref_latents.append(ref_latents[:, :, idx])
+                        latents = torch.stack(latents, 2)
+                        audio_embeds = torch.stack(audio_embeds, 0).to(device, dtype=weight_dtype)
+                        infer_mask_latents = torch.stack(infer_mask_latents, 2)
+                        infer_masked_image_latents = torch.stack(infer_masked_image_latents, 2)
+                        infer_ref_latents = torch.stack(infer_ref_latents, 2)
 
-                    input_latents = latents.clone()
-                    motion_switchs = torch.tensor([1]).to(device, dtype=weight_dtype)
+                        input_latents = latents.clone()
+                        motion_switchs = torch.tensor([1]).to(device, dtype=weight_dtype)
 
-                    input_latents = torch.cat(
-                        [input_latents, infer_mask_latents, infer_masked_image_latents, infer_ref_latents],
-                        dim=1
-                    )
-                    noise_pred = self.unet(
-                        input_latents, t, encoder_hidden_states=audio_embeds, motion_switchs=motion_switchs
-                    ).sample
+                        input_latents = torch.cat(
+                            [input_latents, infer_mask_latents, infer_masked_image_latents, infer_ref_latents],
+                            dim=1
+                        )
+                    with timer.section("unet"):
+                        noise_pred = self.unet(
+                            input_latents, t, encoder_hidden_states=audio_embeds, motion_switchs=motion_switchs
+                        ).sample
 
-                    latents = one_step_sampling(self.scheduler, noise_pred, t.unsqueeze(0), latents)
+                    with timer.section("sampler"):
+                        latents = one_step_sampling(self.scheduler, noise_pred, t.unsqueeze(0), latents)
 
-                    for iii in range(num_frames):
-                        p = index_start + iii
-                        if p >= all_latents.shape[2]:
-                            break
-                        pred_latents[:, :, p] += latents[:, :, iii]
-                        counter[:, :, p] += 1
-                pred_latents = pred_latents / counter
-                all_latents = pred_latents
+                        for iii in range(num_frames):
+                            p = index_start + iii
+                            if p >= all_latents.shape[2]:
+                                break
+                            pred_latents[:, :, p] += latents[:, :, iii]
+                            counter[:, :, p] += 1
+                with timer.section("sampler"):
+                    pred_latents = pred_latents / counter
+                    all_latents = pred_latents
 
                 progress_bar.update()
 
         # all_latents[:, :, fl_frame_idxs] = fl_all_latents
 
-        sync_outs = self.decode_latents(all_latents)
+        with timer.section("vae_decode", frames=total_num_frames):
+            sync_outs = self.decode_latents(all_latents)
 
-        sync_outs = self.paste_surrounding_pixels_back(
-            sync_outs, ref_pixel_values, 1 - blur_masks, device, weight_dtype
-        )
+        with timer.section("paste_back", frames=total_num_frames):
+            sync_outs = self.paste_surrounding_pixels_back(
+                sync_outs, ref_pixel_values, 1 - blur_masks, device, weight_dtype
+            )
 
         org_h, org_w = video_frames[0].shape[:2]
-        out_video = VideoWriter(video_out_path, org_h, org_w, fps=video_fps, audio_stream=audio_path)
-        for frame, face_flag, sync_out, crop_rect, M in zip(video_frames, face_flags, sync_outs, crop_rects, Ms):
-            if face_flag == 0:
-                out_video.write(frame)
-            else:
-                sync_out = (sync_out.cpu() / 2 + 0.5).clamp(0, 1) * 255
-                sync_out = np.transpose(sync_out.numpy(), (1, 2, 0)).astype(np.uint8)
-                inv_face, inv_mask = self.get_inv_face(sync_out, (org_w, org_h), M, need_mask=True)
-                frame = inv_face * inv_mask + frame * (1 - inv_mask)
-                out_video.write(frame)
-        out_video.close()
+        with timer.section("warp_write", frames=total_num_frames):
+            out_video = VideoWriter(video_out_path, org_h, org_w, fps=video_fps, audio_stream=audio_path)
+            for frame, face_flag, sync_out, crop_rect, M in zip(video_frames, face_flags, sync_outs, crop_rects, Ms):
+                if face_flag == 0:
+                    out_video.write(frame)
+                else:
+                    sync_out = (sync_out.cpu() / 2 + 0.5).clamp(0, 1) * 255
+                    sync_out = np.transpose(sync_out.numpy(), (1, 2, 0)).astype(np.uint8)
+                    inv_face, inv_mask = self.get_inv_face(sync_out, (org_w, org_h), M, need_mask=True)
+                    frame = inv_face * inv_mask + frame * (1 - inv_mask)
+                    out_video.write(frame)
+        with timer.section("mux_close"):
+            out_video.close()
+
+        timer.set_meta(
+            frames=total_num_frames,
+            num_inference_steps=len(timesteps),
+            unet_batch=1,
+        )
+        timer.mark_wall_end()
 
         if is_train:
             self.unet.train()

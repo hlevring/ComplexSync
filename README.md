@@ -221,6 +221,8 @@ Other options:
 | `--guidance_scale` | 3.0 | Audio guidance scale (stage 1) |
 | `--seed` | 1247 | Random seed, `-1` for a random one |
 | `--silence_ref` | off | Stage 3: during silences in the audio, use the nearest closed-mouth source frame as reference so the mouth does not copy the source video's speech |
+| `--profile` | off | Print a per-phase GPU timing table (Whisper, face, VAE, UNet, decode, write) and write a JSON file next to the output |
+| `--timing_json` | `<output>.timing.json` | Where `--profile` writes the timing JSON. In directory mode this is a directory, one JSON per video |
 | `--unet_config_path` | derived from `--model_type` | Override the UNet config |
 | `--model_root` | `models` / `$MODEL_ROOT` | Root directory of the model assets |
 | `--insightface_root` | `~/.insightface` / `$INSIGHTFACE_ROOT` | Root directory of the InsightFace model pack |
